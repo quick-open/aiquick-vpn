@@ -72,7 +72,16 @@ def ensure_dirs():
 
 
 def _defaults():
-    return {"theme": "dark", "recent": None}
+    return {"theme": "dark", "recent": None, "usernames": {}}
+
+
+def _clean_usernames(value):
+    """Only ``{profile: username}`` string pairs survive (no secrets here)."""
+    if not isinstance(value, dict):
+        return {}
+    return {k: v for k, v in value.items()
+            if isinstance(k, str) and isinstance(v, str) and v
+            and len(v) <= 256 and "\n" not in v}
 
 
 def load():
@@ -87,6 +96,7 @@ def load():
             recent = data.get("recent")
             if isinstance(recent, str) and recent.strip():
                 cfg["recent"] = recent
+            cfg["usernames"] = _clean_usernames(data.get("usernames"))
     except Exception:
         pass  # missing/corrupt -> defaults; never fatal
     return cfg
@@ -99,6 +109,7 @@ def save(cfg):
         clean = {
             "theme": cfg.get("theme") if cfg.get("theme") in VALID_THEMES else "dark",
             "recent": cfg.get("recent") if isinstance(cfg.get("recent"), str) else None,
+            "usernames": _clean_usernames(cfg.get("usernames")),
         }
         tmp = config_path() + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -127,4 +138,25 @@ def get_recent():
 def set_recent(name):
     cfg = load()
     cfg["recent"] = name or None
+    save(cfg)
+
+
+def get_username(profile):
+    """The remembered username for *profile* (opt-in), or ``None``.
+
+    Only usernames are ever remembered -- never passwords, OTP codes,
+    challenge responses or key passphrases.
+    """
+    return load().get("usernames", {}).get(profile)
+
+
+def set_username(profile, username):
+    """Remember *username* for *profile*; ``None``/empty forgets it."""
+    cfg = load()
+    names = dict(cfg.get("usernames") or {})
+    if username:
+        names[profile] = username
+    else:
+        names.pop(profile, None)
+    cfg["usernames"] = names
     save(cfg)

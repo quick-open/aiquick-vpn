@@ -10,6 +10,9 @@ clean.
 
 from __future__ import annotations
 
+import shutil
+import tempfile
+
 import pytest
 
 
@@ -50,7 +53,11 @@ def _isolated_config(tmp_path, monkeypatch):
     """Redirect all config + profile storage into a per-test tmp dir."""
     monkeypatch.setenv("AIQUICK_VPN_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("AIQUICK_VPN_NO_TRAY", "1")
+    # short private runtime dir (unix socket paths are limited to ~100 bytes)
+    rt = tempfile.mkdtemp(prefix="aqv")
+    monkeypatch.setenv("AIQUICK_VPN_RUNTIME_DIR", rt)
     yield
+    shutil.rmtree(rt, ignore_errors=True)
 
 
 @pytest.fixture

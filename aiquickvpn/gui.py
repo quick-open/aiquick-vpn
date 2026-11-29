@@ -16,9 +16,15 @@ House-style guarantees baked in here:
   * Degrades gracefully: with no display or without customtkinter it prints a
     note and returns 0; with no ``openvpn`` binary it shows a clear banner and
     disables Connect rather than failing.
-  * Secrets stay in memory: a username/password (for profiles that need one) is
-    prompted at connect time, written to a 0600 temp file consumed by openvpn,
-    and deleted as soon as the tunnel is up — never persisted.
+  * Secrets never touch the disk: openvpn runs with a management interface and
+    asks the app for the username/password, a static-challenge one-time code
+    (sent as SCRV1), a dynamic CRV1 challenge or a private-key passphrase at
+    connect time; the answers go straight over the private socket.  Only a
+    username may be remembered, and only when the user ticks the box.
+  * Disconnect works although openvpn runs as root (pkexec): it is stopped
+    with ``signal SIGTERM`` over the management interface, with a verified,
+    elevated kill as the fallback.  Quitting the app disconnects; a tunnel a
+    previous run left behind is reattached at startup.
   * Optional tray presence (connect/disconnect + status colour); fully guarded.
 
 100% AI-built, open source, published on QuickOpen (quickopen.ai).
@@ -27,6 +33,7 @@ House-style guarantees baked in here:
 from __future__ import annotations
 
 import os
+import queue
 import sys
 import threading
 
@@ -34,7 +41,7 @@ import threading
 # merely importing this module (packaging, headless CI) never fails.
 
 APP_NAME = "AIQuick VPN"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.7"
 WINDOW_TITLE = "AIQuick VPN — by QuickOpen (quickopen.ai)"
 PROJECT_URL = "https://quickopen.ai/projects/aiquick-vpn"
 ACCENT = "#0891b2"      # cyan — matches the shield/keyhole icon
@@ -95,7 +102,6 @@ def open_with_default_app(path):
 # ---------------------------------------------------------------------------
 def build_app():
     """Construct and return the App class bound to live GUI imports."""
-    import tempfile
     import tkinter as tk
     from tkinter import filedialog, messagebox, simpledialog, ttk
     from .aura import filedialog  # noqa: F811 - Aura kdialog-native pickers
@@ -118,6 +124,54 @@ def build_app():
         ovpn.ERROR: "Connection failed",
     }
 
+    class PromptDialog(ctk.CTkToplevel):
+        """Modal Aura-styled dialog (same shape as aurakit's ``Dialog``,
+        which this app's vendored aura.py predates)."""
+
+        def __init__(self, master, title, size):
+            super().__init__(master, fg_color=aura._pair("bg"))
+            self.title(title)
+            self.geometry("%dx%d" % size)
+            self.resizable(False, False)
+            self.transient(master)
+            aura.Heading(self, title).pack(anchor="w", padx=20, pady=(16, 4))
+            self.body = ctk.CTkFrame(self, fg_color="transparent")
+            self.body.pack(fill="both", expand=True, padx=20, pady=(6, 4))
+            self.buttons = ctk.CTkFrame(self, fg_color="transparent")
+            self.buttons.pack(fill="x", padx=20, pady=(4, 16))
+            self.after(60, self._center_and_grab)
+
+        def _center_and_grab(self):
+            try:
+                self.update_idletasks()
+                m = self.master
+                x = m.winfo_rootx() + (m.winfo_width() -
+                                       self.winfo_width()) // 2
+                y = m.winfo_rooty() + (m.winfo_height() -
+                                       self.winfo_height()) // 3
+                self.geometry("+%d+%d" % (max(0, x), max(0, y)))
+                self.lift()
+                self.focus_force()
+                self.grab_set()
+            except Exception:
+                pass
+
+        def add_button(self, text, command=None, kind="primary"):
+            btn = aura.AuraButton(self.buttons, text=text, kind=kind,
+                                  height=32, command=command or self.close)
+            btn.pack(side="right", padx=(8, 0))
+            return btn
+
+        def close(self):
+            try:
+                self.grab_release()
+            except Exception:
+                pass
+            try:
+                self.destroy()
+            except Exception:
+                pass
+
     class App(aura.AuraApp):
         def __init__(self):
             super().__init__(
@@ -130,7 +184,12 @@ def build_app():
 
             self._img_refs_gui = []
             self._conn = None            # live VPNConnection, or None
-            self._auth_file = None       # temp credentials file (deleted after use)
+            self._orphans = []           # openvpn PIDs from an older run
+            self._prompt_dlg = None      # open credential dialog
+            self._closing = False
+            # worker/tray threads hand UI work to the Tk thread via a queue
+            # (Tk calls from other threads are not safe)
+            self._uiq = queue.Queue()
             self._state = ovpn.DISCONNECTED
             self._tray = None
 
@@ -149,6 +208,28 @@ def build_app():
             self.set_status("Ready — nothing is connected.")
             self.protocol("WM_DELETE_WINDOW", self._on_close)
             self._start_tray()
+            self.after(50, self._drain_ui)
+            self.after(300, self._reattach_previous)
+
+        def _post(self, fn):
+            self._uiq.put(fn)
+
+        def _drain_ui(self):
+            for _ in range(200):
+                try:
+                    fn = self._uiq.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    fn()
+                except Exception:
+                    if os.environ.get("AIQUICK_VPN_DEBUG"):
+                        import traceback
+                        traceback.print_exc()
+            try:
+                self.after(50, self._drain_ui)
+            except Exception:
+                pass
 
         # ---- assets / icon
         def _set_icon(self):
@@ -172,9 +253,9 @@ def build_app():
         def _start_tray(self):
             try:
                 self._tray = traymod.start_tray(
-                    on_toggle=lambda: self.after(0, self._toggle_connection),
-                    on_show=lambda: self.after(0, self._raise_window),
-                    on_quit=lambda: self.after(0, self._on_close),
+                    on_toggle=lambda: self._post(self._toggle_connection),
+                    on_show=lambda: self._post(self._raise_window),
+                    on_quit=lambda: self._post(self._on_close),
                     initial_state=self._state)
             except Exception:
                 self._tray = None
@@ -291,7 +372,10 @@ def build_app():
         def _update_connect_enabled(self):
             can = (ovpn.openvpn_available()
                    and bool(ovpn.list_profiles())
-                   and self._state in (ovpn.DISCONNECTED, ovpn.ERROR))
+                   and self._state in (ovpn.DISCONNECTED, ovpn.ERROR)
+                   and not self._orphans
+                   and not (self._conn is not None
+                            and self._conn.is_running()))
             try:
                 self._connect_btn.configure(state="normal" if can else "disabled")
             except Exception:
@@ -313,38 +397,157 @@ def build_app():
                 return None
             return name
 
-        def _prompt_auth_file(self, name):
-            """Prompt for username/password and write a 0600 temp file for openvpn.
+        def _conn_callbacks(self):
+            return dict(
+                on_state=lambda st: self._post(lambda: self._apply_state(st)),
+                on_log=lambda ln: self._post(lambda: self._log_write(ln)),
+                on_prompt=lambda pr: self._post(lambda: self._show_prompt(pr)))
 
-            Returns the temp-file path, or None if the user cancelled.  The file
-            is deleted as soon as the tunnel is up (see :meth:`_clear_auth`).
-            """
-            user = simpledialog.askstring(
-                APP_NAME, f"Username for {name}:", parent=self)
-            if user is None:
-                return None
-            pw = simpledialog.askstring(
-                APP_NAME, f"Password for {name}:", show="*", parent=self)
-            if pw is None:
-                return None
-            fd, path = tempfile.mkstemp(prefix="aqvpn-", suffix=".auth")
+        def _reattach_previous(self):
+            """Pick up a tunnel an earlier run of the app left running."""
+            if self._conn is not None:
+                return
             try:
-                os.write(fd, (user + "\n" + pw + "\n").encode("utf-8"))
-            finally:
-                os.close(fd)
-            try:
-                os.chmod(path, 0o600)
+                conn = ovpn.VPNConnection.attach_existing(
+                    **self._conn_callbacks())
             except Exception:
-                pass
-            return path
+                conn = None
+            if conn is not None:
+                self._conn = conn
+                self._log_write(
+                    f"--- reattached to the tunnel still running from an "
+                    f"earlier session (profile {conn.profile_name}, "
+                    f"openvpn PID {conn.pid or '?'}) ---")
+                self._apply_state(conn.state)
+                self.set_status(
+                    f"Reattached to {conn.profile_name} — it was still "
+                    "running. Disconnect stops it.", kind="ok")
+                return
+            try:
+                self._orphans = ovpn.find_orphans()
+            except Exception:
+                self._orphans = []
+            if self._orphans:
+                pids = ", ".join(str(p) for p in self._orphans)
+                self._log_write(f"--- openvpn from an earlier session is still "
+                                f"running (PID {pids}) ---")
+                self._show_error(
+                    f"A tunnel from an earlier session is still running "
+                    f"(openvpn PID {pids}). Press Disconnect to stop it.")
+                self._apply_state(self._state)
 
-        def _clear_auth(self):
-            if self._auth_file and os.path.exists(self._auth_file):
+        # -- credential prompts (management --management-query-passwords) --
+        def _show_prompt(self, prompt):
+            """Ask for what openvpn needs; answers go over the socket."""
+            conn = self._conn
+            if conn is None:
+                return
+            if self._prompt_dlg is not None:
                 try:
-                    os.remove(self._auth_file)
+                    self._prompt_dlg.close()
                 except Exception:
                     pass
-            self._auth_file = None
+            name = conn.profile_name
+            kind = prompt.kind
+            title = {"auth": "Sign in", "challenge": "Verification code",
+                     "passphrase": "Private key passphrase"}.get(kind,
+                                                                 "OpenVPN")
+            height = 250
+            if kind == "auth":
+                height = 330 + (90 if prompt.static else 0)
+            if prompt.error:
+                height += 30
+            dlg = PromptDialog(self, f"{title} — {name}", (500, height))
+            self._prompt_dlg = dlg
+            fields = {}
+
+            def caption(text, danger=False):
+                aura.Caption(dlg.body, text, wraplength=450, justify="left",
+                             text_color=(aura._pair("danger") if danger
+                                         else aura._pair("muted"))).pack(
+                    anchor="w", pady=(0, 6))
+
+            def entry(label, key, secret=True, value=""):
+                aura.SectionLabel(dlg.body, label).pack(anchor="w",
+                                                        pady=(6, 2))
+                e = aura.AuraEntry(dlg.body, width=440, height=32,
+                                   show="•" if secret else "")
+                e.pack(anchor="w")
+                if value:
+                    e.insert(0, value)
+                fields[key] = e
+                return e
+
+            if prompt.error:
+                caption("✕  " + prompt.error[:1].upper() + prompt.error[1:],
+                        danger=True)
+            remember = None
+            if kind == "auth":
+                remembered = appconfig.get_username(name) or ""
+                if prompt.need_username:
+                    entry("Username", "user", secret=False, value=remembered)
+                entry("Password", "password")
+                if prompt.static is not None:
+                    entry(prompt.static.text or "One-time code", "response",
+                          secret=not prompt.static.echo)
+                if prompt.need_username:
+                    remember = aura.Switch(dlg.body, text="Remember username")
+                    remember.pack(anchor="w", pady=(10, 0))
+                    (remember.select if remembered else remember.deselect)()
+                caption("Passwords and codes are passed to OpenVPN directly "
+                        "and never stored.")
+            elif kind == "challenge":
+                caption(prompt.dynamic.text or "The server asks for a code.")
+                entry("Response", "response",
+                      secret=not prompt.dynamic.echo)
+            elif kind == "passphrase":
+                caption("The profile's private key is encrypted.")
+                entry("Passphrase", "password")
+            else:
+                caption(f"OpenVPN asks for: {prompt.realm}")
+                if prompt.need_username:
+                    entry("Username", "user", secret=False)
+                entry("Password", "password")
+
+            def submit(_e=None):
+                vals = {k: e.get() for k, e in fields.items()}
+                if remember is not None:
+                    appconfig.set_username(
+                        name, vals.get("user") if remember.get() else None)
+                dlg.close()
+                self._prompt_dlg = None
+                self.set_status("Signing in…", kind="working")
+
+                def work():
+                    try:
+                        conn.answer(prompt, username=vals.get("user"),
+                                    password=vals.get("password", ""),
+                                    response=vals.get("response"))
+                    except AIQuickVPNError as exc:
+                        msg = str(exc)
+                        self._post(lambda: self._show_error(msg))
+                threading.Thread(target=work, daemon=True).start()
+
+            def cancel():
+                dlg.close()
+                self._prompt_dlg = None
+                self._log_write("--- sign-in cancelled ---")
+                self._disconnect()
+
+            dlg.add_button("Connect", command=submit)
+            dlg.add_button("Cancel", command=cancel, kind="ghost")
+            dlg.protocol("WM_DELETE_WINDOW", cancel)
+            dlg.bind("<Escape>", lambda _e: cancel())
+            dlg.bind("<Return>", submit)
+            first = next(iter(fields.values()), None)
+            if first is not None:
+                if fields.get("user") is not None and fields["user"].get():
+                    first = fields.get("password", first)
+                self.after(120, first.focus_set)
+            dlg._prompt_fields = fields
+            dlg._prompt_submit = submit
+            dlg._prompt_cancel = cancel
+            return dlg
 
         def _connect(self):
             if self._conn is not None and self._conn.is_running():
@@ -357,45 +560,60 @@ def build_app():
             if not name:
                 self._show_error("Import a profile first (Profiles tab).")
                 return
-            # Ask for credentials only if the profile needs them.
-            auth_file = None
             try:
                 info = ovpn.profile_info(name)
             except AIQuickVPNError as exc:
                 self._show_error(str(exc))
                 return
-            if info.auth_user_pass:
-                auth_file = self._prompt_auth_file(name)
-                if auth_file is None:
-                    self.set_status("Ready — nothing is connected.")
-                    return
-            self._auth_file = auth_file
 
             self._log_write(f"--- connecting {name} ---")
+            for w in info.warnings:
+                self._log_write(f"warning: {w}")
             appconfig.set_recent(name)
-            conn = ovpn.VPNConnection(
-                name,
-                on_state=lambda s: self.after(0, lambda: self._apply_state(s)),
-                on_log=lambda ln: self.after(0, lambda: self._log_write(ln)))
+            conn = ovpn.VPNConnection(name, **self._conn_callbacks())
             try:
-                conn.start(auth_file=auth_file)
+                conn.start()
             except AIQuickVPNError as exc:
-                self._clear_auth()
                 self._show_error(str(exc))
                 return
             self._conn = conn
-            self.set_status("Connecting…", kind="working")
+            self.set_status("Connecting… (approve the administrator prompt "
+                            "if one appears)", kind="working")
 
-        def _disconnect(self):
+        def _disconnect(self, then=None):
             conn = self._conn
-            if conn is None:
+            orphans = list(self._orphans)
+            if conn is None and not orphans:
                 self._apply_state(ovpn.DISCONNECTED)
+                if then:
+                    then(True)
                 return
             self.set_status("Disconnecting…", kind="working")
 
             def work():
-                conn.stop()
+                if conn is not None:
+                    ok = conn.stop()
+                    msg = conn.last_error
+                else:
+                    left = ovpn.stop_orphans(orphans)
+                    ok = not left
+                    msg = (None if ok else
+                           f"openvpn (PID {', '.join(map(str, left))}) is "
+                           "still running — approve the administrator prompt "
+                           "or end it from a terminal")
+                self._post(lambda: self._after_disconnect(ok, msg, then))
             threading.Thread(target=work, daemon=True).start()
+
+        def _after_disconnect(self, ok, msg, then=None):
+            if ok:
+                self._orphans = []
+                self._log_write("--- disconnected (openvpn has exited) ---")
+                self._apply_state(ovpn.DISCONNECTED)
+                self.report_success("Disconnected.")
+            else:
+                self._show_error(msg or "The tunnel could not be stopped.")
+            if then:
+                then(ok)
 
         def _toggle_connection(self):
             if self._conn is not None and self._conn.is_running():
@@ -462,7 +680,9 @@ def build_app():
             except Exception:
                 pass
             running = state in (ovpn.CONNECTING, ovpn.CONNECTED,
-                                ovpn.RECONNECTING, ovpn.DISCONNECTING)
+                                ovpn.RECONNECTING, ovpn.DISCONNECTING) or \
+                bool(self._orphans) or \
+                (self._conn is not None and self._conn.is_running())
             try:
                 self._disconnect_btn.configure(
                     state="normal" if running else "disabled")
@@ -471,16 +691,19 @@ def build_app():
             self._update_connect_enabled()
 
             if state == ovpn.CONNECTED:
-                self._clear_auth()               # creds consumed; wipe temp file
                 self.report_success("Connected.")
             elif state == ovpn.ERROR:
-                self._clear_auth()
                 self._show_error(
                     (self._conn.last_error if self._conn and self._conn.last_error
                      else "Connection failed — see the session log."))
             elif state == ovpn.DISCONNECTED:
-                self._clear_auth()
                 self.set_status("Not connected.")
+                if self._prompt_dlg is not None:
+                    try:
+                        self._prompt_dlg.close()
+                    except Exception:
+                        pass
+                    self._prompt_dlg = None
                 if self._conn is not None and not self._conn.is_running():
                     self._conn = None
             if self._tray is not None:
@@ -566,6 +789,14 @@ def build_app():
                 lines.append(f"  auth     {info.auth}")
             lines.append("  login    " + ("username/password required"
                          if info.auth_user_pass else "certificate only"))
+            if info.static_challenge:
+                lines.append("  2FA      static challenge: "
+                             f"{info.static_challenge.text!r}"
+                             + (" (code shown)" if info.static_challenge.echo
+                                else " (code hidden)"))
+            if info.key_encrypted:
+                lines.append("  key      encrypted (passphrase asked at "
+                             "connect)")
             if info.inline_blocks:
                 lines.append(f"  inline   {', '.join(info.inline_blocks)}")
             for w in info.warnings:
@@ -636,8 +867,12 @@ def build_app():
                      "connect, disconnect and live status.\n\n"
                      "It never dials anywhere on its own: no telemetry, no "
                      "dial-home, no auto-update. A tunnel is established only "
-                     "when you press Connect. Credentials are asked for at "
-                     "connect time and never stored.").pack(anchor="w")
+                     "when you press Connect. Passwords, one-time codes and "
+                     "key passphrases are asked for at connect time and "
+                     "passed to OpenVPN directly — never stored (only a "
+                     "username, if you tick Remember).\n\n"
+                     "Closing the app disconnects the tunnel.").pack(
+                anchor="w")
             aura.Caption(card.body,
                          "Licensed under Apache-2.0. Drives the OpenVPN client "
                          "(GPLv2); built on CustomTkinter (MIT).").pack(
@@ -648,12 +883,34 @@ def build_app():
 
         # ---- shutdown
         def _on_close(self):
-            try:
-                if self._conn is not None:
-                    self._conn.stop()
-            except Exception:
-                pass
-            self._clear_auth()
+            """Quit = disconnect first; never leave a tunnel up silently."""
+            if self._closing:
+                return
+            conn = self._conn
+            if (conn is not None and conn.is_running()) or self._orphans:
+                self._closing = True
+                self._log_write("--- disconnecting before quitting ---")
+
+                def done(ok):
+                    if ok:
+                        self._quit_now()
+                        return
+                    self._closing = False
+                    leave = messagebox.askyesno(
+                        APP_NAME,
+                        "The tunnel could not be stopped, so it is still up.\n\n"
+                        "Quit anyway and leave it running? AIQuick VPN "
+                        "reattaches to it when you open the app again.",
+                        parent=self)
+                    if leave:
+                        if self._conn is not None:
+                            self._conn.detach()
+                        self._quit_now()
+                self._disconnect(then=done)
+                return
+            self._quit_now()
+
+        def _quit_now(self):
             if self._tray is not None:
                 try:
                     self._tray.stop()

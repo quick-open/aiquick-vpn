@@ -30,17 +30,27 @@ established only when the user explicitly calls :func:`VPNConnection.start` /
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import secrets
+import shlex
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 from . import config as appconfig
 from .errors import AIQuickVPNError
+from .management import (MGMT_STATE_MAP, DynamicChallenge, Endpoint,
+                         ManagementClient, StaticChallenge,
+                         parse_password_line, parse_state_line,
+                         static_challenge_password)
 
 # --------------------------------------------------------------------------- #
 # Connection states
@@ -87,6 +97,21 @@ class ConfigInfo:
     inline_blocks: List[str] = field(default_factory=list)  # ca, cert, key, tls-auth…
     directives: int = 0
     warnings: List[str] = field(default_factory=list)
+    auth_user_pass_file: Optional[str] = None   # auth-user-pass <file>
+    static_challenge: Optional[StaticChallenge] = None
+    key_encrypted: bool = False          # inline key needs a passphrase
+    scripts: List[str] = field(default_factory=list)   # up/down/plugin...
+    script_security: int = 1
+
+    @property
+    def runs_root_commands(self) -> bool:
+        """True if connecting would run profile-supplied code as root.
+
+        ``plugin`` always loads (as root); ``up``/``down``-style scripts
+        run only with ``script-security 2`` or higher.
+        """
+        return "plugin" in self.scripts or (
+            self.script_security >= 2 and bool(self.scripts))
 
     @property
     def has_inline_ca(self) -> bool:
@@ -102,6 +127,13 @@ class ConfigInfo:
             "auth_user_pass": self.auth_user_pass,
             "inline_blocks": list(self.inline_blocks),
             "warnings": list(self.warnings),
+            "static_challenge": (
+                {"text": self.static_challenge.text,
+                 "echo": self.static_challenge.echo,
+                 "concat": self.static_challenge.concat}
+                if self.static_challenge else None),
+            "key_encrypted": self.key_encrypted,
+            "scripts": list(self.scripts),
         }
 
 
@@ -153,6 +185,8 @@ def parse_config(text: str) -> ConfigInfo:
         if in_block:
             if line.lower() == f"</{in_block}>":
                 in_block = None
+            elif in_block in ("key", "pkcs12") and "ENCRYPTED" in line:
+                info.key_encrypted = True
             continue
         m = re.match(r"^<([a-zA-Z0-9_-]+)>$", line)
         if m:
@@ -161,8 +195,10 @@ def parse_config(text: str) -> ConfigInfo:
                 info.inline_blocks.append(in_block)
             continue
 
-        parts = line.split()
-        key = parts[0].lower()
+        parts = _split_directive(line)
+        if not parts:
+            continue
+        key = parts[0].lower().lstrip("-")
         args = parts[1:]
         info.directives += 1
 
@@ -189,6 +225,19 @@ def parse_config(text: str) -> ConfigInfo:
         elif key == "auth-user-pass":
             # No file argument -> credentials are prompted interactively.
             info.auth_user_pass = not bool(args)
+            info.auth_user_pass_file = args[0] if args else None
+        elif key == "static-challenge" and args:
+            echo = len(args) > 1 and args[1].strip() == "1"
+            fmt = args[2].lower() if len(args) > 2 else "scrv1"
+            info.static_challenge = StaticChallenge(
+                text=args[0], echo=echo, concat=(fmt == "concat"))
+        elif key == "askpass" and not args:
+            info.key_encrypted = True
+        elif key == "script-security" and args and args[0].isdigit():
+            info.script_security = int(args[0])
+        elif key in _SCRIPT_DIRECTIVES and args:
+            if key not in info.scripts:
+                info.scripts.append(key)
 
     # Apply global proto/port to remotes that did not specify their own.
     if global_proto:
@@ -202,7 +251,30 @@ def parse_config(text: str) -> ConfigInfo:
 
     if not info.remotes:
         info.warnings.append("no 'remote' server line found")
+    if info.static_challenge and not info.auth_user_pass and \
+            not info.auth_user_pass_file:
+        info.warnings.append("static-challenge without auth-user-pass is "
+                             "ignored by openvpn")
+    if info.runs_root_commands:
+        info.warnings.append(
+            "this profile runs its own commands as root when it connects ("
+            + ", ".join(info.scripts) + ") — only use profiles you trust")
     return info
+
+
+# directives that make openvpn execute or load something from the profile
+_SCRIPT_DIRECTIVES = ("up", "down", "route-up", "route-pre-down", "ipchange",
+                      "plugin", "tls-verify", "learn-address",
+                      "client-connect", "client-disconnect",
+                      "auth-user-pass-verify", "tls-crypt-v2-verify")
+
+
+def _split_directive(line: str) -> List[str]:
+    """Split a config line like openvpn does (quotes, backslash escapes)."""
+    try:
+        return shlex.split(line, comments=False, posix=True)
+    except ValueError:
+        return line.split()
 
 
 # --------------------------------------------------------------------------- #
@@ -216,6 +288,12 @@ def build_connect_args(
     log_file: Optional[str] = None,
     mgmt_port: Optional[int] = None,
     verb: int = 3,
+    management: Optional[Endpoint] = None,
+    mgmt_password_file: Optional[str] = None,
+    mgmt_client_user: Optional[str] = None,
+    query_passwords: bool = False,
+    hold: bool = False,
+    auth_retry: Optional[str] = None,
 ) -> List[str]:
     """Build the ``openvpn`` argument vector (no leading ``openvpn``).
 
@@ -225,6 +303,10 @@ def build_connect_args(
         build_connect_args("/cfg/office.ovpn", writepid="/run/x.pid")
             -> ["--config", "/cfg/office.ovpn", "--nobind",
                 "--writepid", "/run/x.pid", "--verb", "3"]
+
+    *management* adds the management interface: a unix socket restricted to
+    *mgmt_client_user*, or ``127.0.0.1:<port>`` with *mgmt_password_file*.
+    No secret ever appears in the argument vector -- only file paths.
     """
     if not profile_file:
         raise AIQuickVPNError("no profile file given")
@@ -235,8 +317,23 @@ def build_connect_args(
         args += ["--writepid", writepid]
     if log_file:
         args += ["--log", log_file]
-    if mgmt_port:
+    if management is not None:
+        if management.path:
+            args += ["--management", management.path, "unix"]
+            if mgmt_client_user:
+                args += ["--management-client-user", mgmt_client_user]
+        else:
+            args += ["--management", management.host, str(int(management.port))]
+            if mgmt_password_file:
+                args.append(mgmt_password_file)
+    elif mgmt_port:
         args += ["--management", "127.0.0.1", str(int(mgmt_port))]
+    if query_passwords:
+        args.append("--management-query-passwords")
+    if hold:
+        args.append("--management-hold")
+    if auth_retry:
+        args += ["--auth-retry", auth_retry]
     args += ["--verb", str(int(verb))]
     return args
 
@@ -455,23 +552,293 @@ def unavailable_message() -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Private runtime directory (management socket / session record)
+# --------------------------------------------------------------------------- #
+RUNTIME_ENV = "AIQUICK_VPN_RUNTIME_DIR"
+SESSION_FILE = "session.json"
+SOCKET_NAME = "mgmt.sock"
+PASSWORD_FILE = "mgmt.pw"
+
+
+def runtime_dir(create: bool = True) -> str:
+    """Private per-user directory for the management socket + session record.
+
+    ``$AIQUICK_VPN_RUNTIME_DIR`` -> ``$XDG_RUNTIME_DIR/aiquick-vpn`` (Linux)
+    -> ``<config dir>/run``.  Created ``0700``; on POSIX a directory that is
+    not ours or is open to group/others is refused (the socket inside lets
+    its user stop the tunnel and answer credential prompts).
+    """
+    d = os.environ.get(RUNTIME_ENV)
+    if not d:
+        xdg = os.environ.get("XDG_RUNTIME_DIR")
+        if os.name != "nt" and xdg and os.path.isdir(xdg):
+            d = os.path.join(xdg, "aiquick-vpn")
+        else:
+            d = os.path.join(appconfig.config_dir(), "run")
+    if create:
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        except OSError as exc:
+            raise AIQuickVPNError(f"cannot create {d}: {exc}") from None
+        if os.name != "nt":
+            try:
+                os.chmod(d, 0o700)
+                st = os.stat(d)
+                if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                    raise AIQuickVPNError(
+                        f"{d} is not owned by you — refusing to use it")
+            except OSError as exc:
+                raise AIQuickVPNError(f"cannot secure {d}: {exc}") from None
+    return d
+
+
+def _rt(name: str) -> str:
+    return os.path.join(runtime_dir(), name)
+
+
+def read_session() -> Optional[dict]:
+    """The record of a tunnel this app started (or ``None``)."""
+    try:
+        with open(os.path.join(runtime_dir(create=False), SESSION_FILE),
+                  "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_session(data: dict) -> None:
+    try:
+        path = _rt(SESSION_FILE)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except (OSError, AIQuickVPNError):
+        pass
+
+
+def clear_session() -> None:
+    """Remove the session record, socket and password file (best effort)."""
+    d = runtime_dir(create=False)
+    for name in (SESSION_FILE, SOCKET_NAME, PASSWORD_FILE):
+        try:
+            os.remove(os.path.join(d, name))
+        except OSError:
+            pass
+
+
+def _current_user() -> Optional[str]:
+    try:
+        import pwd                                    # POSIX only
+        return pwd.getpwuid(os.getuid()).pw_name
+    except Exception:
+        try:
+            import getpass
+            return getpass.getuser()
+        except Exception:
+            return None
+
+
+def _free_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+    finally:
+        s.close()
+
+
+_FORCE_TCP = False          # tests: exercise the Windows (TCP) endpoint
+
+
+def _new_endpoint() -> Tuple[Endpoint, Optional[str]]:
+    """A fresh management endpoint (+ password file path on Windows)."""
+    d = runtime_dir()
+    if os.name != "nt" and hasattr(socket, "AF_UNIX") and not _FORCE_TCP:
+        path = os.path.join(d, SOCKET_NAME)
+        if len(path.encode()) > 100:
+            raise AIQuickVPNError(
+                f"runtime path too long for a socket: {path} — set "
+                f"{RUNTIME_ENV} to a shorter private directory")
+        try:
+            os.remove(path)                 # stale socket from a crash
+        except OSError:
+            pass
+        return Endpoint(path=path), None
+    password = secrets.token_urlsafe(24)
+    pwfile = os.path.join(d, PASSWORD_FILE)
+    fd = os.open(pwfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(password + "\n")
+    return Endpoint(port=_free_port(), password=password), pwfile
+
+
+# --------------------------------------------------------------------------- #
+# Process helpers (verification + the privileged fallback)
+# --------------------------------------------------------------------------- #
+def pid_alive(pid: Optional[int]) -> bool:
+    """True if process *pid* exists (even when it belongs to root)."""
+    if not pid:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED
+            if not h:
+                return False
+            code = ctypes.c_ulong()
+            k32.GetExitCodeProcess(h, ctypes.byref(code))
+            k32.CloseHandle(h)
+            return code.value == 259                     # STILL_ACTIVE
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass                        # exists, just not ours (root openvpn)
+    except OSError:
+        return False
+    try:                            # a zombie has already exited
+        with open(f"/proc/{int(pid)}/stat", "rb") as fh:
+            return fh.read().rsplit(b")", 1)[1].split()[0] != b"Z"
+    except (OSError, IndexError):
+        return True
+
+
+def pid_cmdline(pid: int) -> Optional[List[str]]:
+    """argv of *pid* (Linux /proc, else ``ps``), or ``None`` if unknown."""
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as fh:
+            raw = fh.read()
+        return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+    except OSError:
+        pass
+    if os.name == "nt":
+        return None
+    try:
+        out = subprocess.run(["ps", "-o", "command=", "-p", str(int(pid))],
+                             capture_output=True, text=True, timeout=5).stdout
+        return out.split() or None
+    except Exception:
+        return None
+
+
+def is_our_openvpn(pid: int, markers: List[str]) -> bool:
+    """Does *pid* look like an openvpn this app started (by its arguments)?"""
+    argv = pid_cmdline(pid)
+    if not argv:
+        return False
+    if not any(os.path.basename(a).startswith("openvpn") for a in argv[:3]):
+        return False
+    return any(m and any(m in a for a in argv) for m in markers)
+
+
+def find_orphans() -> List[int]:
+    """openvpn processes running one of our profiles (Linux; else ``[]``).
+
+    Catches tunnels from builds without a management interface (<= 1.0.6)
+    or a session record that was lost.
+    """
+    if not os.path.isdir("/proc"):
+        return []
+    pdir = appconfig.profiles_dir()
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        if is_our_openvpn(int(entry), [pdir]):
+            found.append(int(entry))
+    return sorted(found)
+
+
+def privileged_kill(pid: int) -> bool:
+    """Ask *pid* to exit with SIGTERM, elevating if it belongs to root.
+
+    The fallback for when the management interface is gone.  Callers must
+    verify the PID first (:func:`is_our_openvpn`).
+    """
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+        return True
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    prefix = _privilege_prefix()
+    kill = shutil.which("kill") or "/bin/kill"
+    if not prefix or os.name == "nt":
+        return False
+    try:
+        res = subprocess.run([*prefix, kill, "-TERM", str(int(pid))],
+                             capture_output=True, text=True, timeout=180)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+# --------------------------------------------------------------------------- #
 # Subprocess boundary (the single seam tests monkeypatch)
 # --------------------------------------------------------------------------- #
 def _spawn(argv: List[str]):
     """Launch *argv* and return the process handle (stdout+stderr merged, text).
 
-    The ONE place AIQuick VPN actually starts ``openvpn``.  Tests replace this
-    with a fake process so the connection state machine is exercised without a
-    real VPN or network.
+    The ONE place the GUI starts ``openvpn``.  Tests replace this with a fake
+    process so the connection state machine is exercised without a real VPN.
+    stdin is closed: credentials go through the management interface.
     """
+    kw = {}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         return subprocess.Popen(
             argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL, text=True, bufsize=1)
+            stdin=subprocess.DEVNULL, text=True, bufsize=1, **kw)
     except FileNotFoundError as exc:
         raise AIQuickVPNError(f"could not launch openvpn: {exc}")
     except Exception as exc:  # pragma: no cover - defensive
         raise AIQuickVPNError(f"could not start openvpn: {exc}")
+
+
+def _spawn_interactive(argv: List[str]):
+    """CLI launch: stdin stays the terminal so openvpn's own prompts
+    (username/password, static-challenge OTP, key passphrase) work."""
+    try:
+        return subprocess.Popen(argv, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, bufsize=1)
+    except FileNotFoundError as exc:
+        raise AIQuickVPNError(f"could not launch openvpn: {exc}")
+    except Exception as exc:  # pragma: no cover - defensive
+        raise AIQuickVPNError(f"could not start openvpn: {exc}")
+
+
+# --------------------------------------------------------------------------- #
+# Credential prompts (management --management-query-passwords)
+# --------------------------------------------------------------------------- #
+@dataclass
+class CredentialPrompt:
+    """What openvpn is asking for; answer with :meth:`VPNConnection.answer`."""
+
+    realm: str                                  # "Auth", "Private Key", ...
+    need_username: bool = False
+    static: Optional[StaticChallenge] = None
+    dynamic: Optional[DynamicChallenge] = None
+    error: Optional[str] = None                 # previous attempt failed
+
+    @property
+    def kind(self) -> str:
+        if self.realm == "Private Key":
+            return "passphrase"
+        if self.dynamic is not None:
+            return "challenge"
+        if self.realm == "Auth":
+            return "auth"
+        return "other"
 
 
 # --------------------------------------------------------------------------- #
@@ -480,24 +847,49 @@ def _spawn(argv: List[str]):
 class VPNConnection:
     """Supervises one ``openvpn`` process and tracks its live state.
 
-    Construct with a profile name and optional callbacks; call :meth:`start` to
-    bring the tunnel up (this is the only method that actually launches
-    ``openvpn``) and :meth:`stop` to tear it down.  A background reader thread
-    classifies the process log via :func:`parse_state_event` and reports state
-    transitions and log lines through the callbacks.
+    :meth:`start` launches openvpn with a **management interface** (a private
+    unix socket, or password-guarded localhost TCP on Windows).  Through it
 
-    ``on_state(state)`` and ``on_log(line)`` are invoked from the reader thread;
-    a GUI should marshal them back to the UI thread (e.g. ``self.after``).
+    * :meth:`stop` sends ``signal SIGTERM`` -- this works although pkexec
+      runs openvpn as root, which is exactly where the old
+      ``Popen.terminate()`` failed with EPERM (silently) and left the tunnel
+      up.  Only if the interface is gone does it fall back to a verified,
+      elevated ``kill`` of the exact openvpn PID, and it reports ERROR --
+      never DISCONNECTED -- while the process is still alive;
+    * credential prompts arrive as :class:`CredentialPrompt` via
+      ``on_prompt(prompt)`` (from a worker thread) and are answered with
+      :meth:`answer`: username/password, static-challenge OTP (SCRV1),
+      CRV1 dynamic challenges and private-key passphrases.  Nothing secret
+      touches the disk or the command line.
+
+    ``on_state(state)``, ``on_log(line)`` and ``on_prompt(prompt)`` are
+    invoked from background threads; a GUI marshals them (``self.after``).
     """
 
     def __init__(self, profile_name: str, *, on_state=None, on_log=None,
-                 privileged: bool = True):
+                 on_prompt=None, privileged: bool = True,
+                 use_management: bool = True):
         self.profile_name = sanitize_name(profile_name)
         self._on_state = on_state
         self._on_log = on_log
+        self._on_prompt = on_prompt
         self._privileged = privileged
+        self._use_mgmt = use_management
         self._proc = None
         self._reader = None
+        self._attacher = None
+        self._mgmt: Optional[ManagementClient] = None
+        self._endpoint: Optional[Endpoint] = None
+        self._pwfile: Optional[str] = None
+        self._elevated = False
+        self._stopping = False
+        self._ever_connected = False
+        self._pending_dynamic: Optional[DynamicChallenge] = None
+        self._auth_error: Optional[str] = None
+        self._stop_lock = threading.Lock()
+        self.attached = threading.Event()
+        self.adopted = False
+        self.pid: Optional[int] = None
         self.state = DISCONNECTED
         self.last_error: Optional[str] = None
 
@@ -517,13 +909,160 @@ class VPNConnection:
         if not os.path.exists(pfile):
             raise AIQuickVPNError(f"no profile named {self.profile_name!r}")
 
-        args = build_connect_args(pfile, auth_file=auth_file)
-        argv = [*_privilege_prefix(), openvpn_path(), *args] if self._privileged \
-            else [openvpn_path(), *args]
+        extra = {}
+        if self._use_mgmt:
+            self._endpoint, self._pwfile = _new_endpoint()
+            extra = dict(management=self._endpoint,
+                         mgmt_password_file=self._pwfile,
+                         mgmt_client_user=(_current_user()
+                                           if self._endpoint.path else None),
+                         query_passwords=True, hold=True,
+                         auth_retry="interact")
+        args = build_connect_args(pfile, auth_file=auth_file, **extra)
+        prefix = _privilege_prefix() if self._privileged else []
+        self._elevated = bool(prefix)
+        argv = [*prefix, openvpn_path(), *args]
+        self._stopping = False
+        self._ever_connected = False
+        self.last_error = None
         self._set_state(CONNECTING)
         self._proc = _spawn(argv)
+        self.pid = getattr(self._proc, "pid", None)
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
+        if self._endpoint is not None:
+            self._attacher = threading.Thread(target=self._attach_loop,
+                                              daemon=True)
+            self._attacher.start()
+
+    # -- management --------------------------------------------------------
+    def _attach_loop(self, deadline: float = 300.0):
+        """Connect to the management interface once openvpn has opened it.
+
+        The wait is long on purpose: pkexec may be showing its password
+        dialog.  openvpn holds (``--management-hold``) until we release it,
+        so nothing dials out before we are attached.
+        """
+        end = time.monotonic() + deadline
+        while time.monotonic() < end and not self._stopping:
+            if self._proc is not None and self._proc.poll() is not None:
+                return
+            try:
+                client = ManagementClient(self._endpoint,
+                                          on_notify=self._on_mgmt,
+                                          on_close=self._on_mgmt_close)
+                client.connect(timeout=2.0)
+            except AIQuickVPNError:
+                time.sleep(0.25)
+                continue
+            self._mgmt = client
+            try:
+                client.command("state on")
+                pid = client.pid()
+                if pid:
+                    self.pid = pid
+                _write_session({"profile": self.profile_name,
+                                "pid": self.pid,
+                                "socket": self._endpoint.path,
+                                "port": self._endpoint.port,
+                                "elevated": self._elevated,
+                                "started": int(time.time())})
+                self.attached.set()
+                client.command("hold release")
+            except AIQuickVPNError as exc:
+                self._log(f"management: {exc}")
+            return
+        if not self._stopping and self._proc is not None \
+                and self._proc.poll() is None:
+            self.last_error = ("could not attach to openvpn's management "
+                               "interface — stopping it")
+            self._log(self.last_error)
+            threading.Thread(target=self.stop, daemon=True).start()
+
+    def _on_mgmt_close(self):
+        self._log("management interface closed")
+
+    def _on_mgmt(self, kind: str, body: str):
+        if kind == "STATE":
+            name, detail = parse_state_line(body)
+            mapped = MGMT_STATE_MAP.get(name or "")
+            if mapped == CONNECTED:
+                self._ever_connected = True
+                self._auth_error = None
+            if mapped:
+                self._set_state(mapped)
+        elif kind == "PASSWORD":
+            req = parse_password_line(body)
+            if req.kind == "failed":
+                if req.dynamic is not None:
+                    self._pending_dynamic = req.dynamic
+                    self._log("server asks for an additional code")
+                else:
+                    self._auth_error = ("authentication failed — check the "
+                                        "username, password or code")
+                    self.last_error = self._auth_error
+                    self._log(self.last_error)
+            elif req.kind == "need":
+                prompt = CredentialPrompt(
+                    realm=req.realm, need_username=req.need_username,
+                    static=req.static,
+                    dynamic=(self._pending_dynamic if req.realm == "Auth"
+                             else None),
+                    error=self._auth_error)
+                if req.realm == "Auth":
+                    self._pending_dynamic = None
+                self._auth_error = None
+                if self._on_prompt is None:
+                    self.last_error = (f"openvpn needs input ({req.realm}) "
+                                       "but nothing can answer it")
+                    threading.Thread(target=self.stop, daemon=True).start()
+                else:
+                    try:
+                        self._on_prompt(prompt)
+                    except Exception:
+                        pass
+        elif kind == "FATAL":
+            self.last_error = body.strip()
+            self._log("fatal: " + body.strip())
+        elif kind == "HOLD" and self.attached.is_set():
+            # openvpn re-entered hold (e.g. after a restart) -- carry on
+            threading.Thread(target=self._safe_command,
+                             args=("hold release",), daemon=True).start()
+        elif kind in ("INFO", "LOG"):
+            pass
+
+    def _safe_command(self, cmd):
+        try:
+            if self._mgmt is not None:
+                self._mgmt.command(cmd)
+        except AIQuickVPNError:
+            pass
+
+    def answer(self, prompt: CredentialPrompt, *, username: Optional[str] = None,
+               password: str = "", response: Optional[str] = None) -> None:
+        """Answer *prompt*; secrets go straight to openvpn over the socket."""
+        if self._mgmt is None:
+            raise AIQuickVPNError("not attached to openvpn")
+        if prompt.dynamic is not None:
+            user = prompt.dynamic.username or username or ""
+            self._mgmt.send_credentials(prompt.realm, user,
+                                        prompt.dynamic.password(response))
+            return
+        pw = password
+        if prompt.static is not None:
+            pw = static_challenge_password(password, response or "",
+                                           prompt.static.concat)
+        self._mgmt.send_credentials(
+            prompt.realm, (username or "") if prompt.need_username else None,
+            pw)
+
+    # -- log reader ----------------------------------------------------------
+    def _log(self, line):
+        if self._on_log:
+            try:
+                self._on_log(line)
+            except Exception:
+                pass
 
     def _read_loop(self):
         proc = self._proc
@@ -531,14 +1070,14 @@ class VPNConnection:
             if proc.stdout is not None:
                 for line in proc.stdout:
                     line = line.rstrip("\n")
-                    if self._on_log:
-                        try:
-                            self._on_log(line)
-                        except Exception:
-                            pass
+                    self._log(line)
                     ev = parse_state_event(line)
                     if ev == ERROR:
                         self.last_error = line
+                    if self._mgmt is not None:
+                        continue        # the management states are exact
+                    if ev == CONNECTED:
+                        self._ever_connected = True
                     if ev is not None:
                         self._set_state(ev)
         except Exception:
@@ -548,8 +1087,15 @@ class VPNConnection:
             proc.wait(timeout=5)
         except Exception:
             pass
-        if self.state not in (ERROR,):
+        if self._stopping:
+            return                      # stop() reports the outcome
+        if self.state == ERROR:
+            return
+        if self.last_error and not self._ever_connected:
+            self._set_state(ERROR)
+        else:
             self._set_state(DISCONNECTED)
+        self._cleanup()
 
     def _set_state(self, state):
         if state not in STATES:
@@ -561,48 +1107,221 @@ class VPNConnection:
             except Exception:
                 pass
 
+    # -- liveness ---------------------------------------------------------------
     def is_running(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        proc = getattr(self, "_proc", None)
+        if proc is not None:
+            return proc.poll() is None
+        if getattr(self, "adopted", False):
+            mgmt = getattr(self, "_mgmt", None)
+            if mgmt is not None and not mgmt.closed.is_set():
+                return True
+            return pid_alive(self.pid) if self.pid else False
+        return False
 
     def reconcile(self) -> str:
         """Correct the reported state against the process that is really there.
 
-        State is otherwise inferred purely from openvpn's log output, so a
-        tunnel that ends without saying so -- the process crashing, being
-        killed from outside, or the peer dropping without a final log line --
-        leaves the UI claiming CONNECTED with nothing to contradict it. That
-        is worse than showing an error: the user believes their traffic is
-        going through a tunnel that is not there.
-
-        Returns the state after reconciling.
+        State is otherwise inferred from openvpn's output, so a tunnel that
+        ends without saying so -- crashed, killed from outside, peer gone --
+        would leave the UI claiming CONNECTED while nothing protects the
+        user's traffic.  Returns the state after reconciling.
         """
         if self.state in (DISCONNECTED, ERROR):
             return self.state
-        if self._proc is None or self._proc.poll() is not None:
+        if not self.is_running():
             self._proc = None
             self._set_state(DISCONNECTED)
         return self.state
 
-    def stop(self, timeout: float = 8.0) -> None:
-        """Tear the tunnel down (terminate the ``openvpn`` process).  Never raises."""
-        proc = self._proc
-        if proc is None:
-            self._set_state(DISCONNECTED)
-            return
+    def _wait_gone(self, timeout: float) -> bool:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if not self.is_running():
+                return True
+            time.sleep(0.1)
+        return not self.is_running()
+
+    def _markers(self) -> List[str]:
+        out = [profile_path(self.profile_name)]
+        ep = getattr(self, "_endpoint", None)
+        if ep is not None and ep.path:
+            out.append(ep.path)
+        return out
+
+    # -- stop ---------------------------------------------------------------------
+    def stop(self, timeout: float = 15.0) -> bool:
+        """Tear the tunnel down.  Returns True once openvpn is really gone.
+
+        1. ``signal SIGTERM`` over the management interface (graceful: the
+           server is told, routes/DNS are restored) -- no privileges needed.
+        2. If that is unavailable or ignored: terminate our own unprivileged
+           process, or SIGTERM the *verified* openvpn PID, elevating with
+           pkexec/sudo when it belongs to root.
+        3. Still alive -> state ERROR with an explanation (never a false
+           "Not connected").  Never raises.
+        """
+        if not hasattr(self, "_stop_lock"):          # bare test doubles
+            self._stop_lock = threading.Lock()
+        with self._stop_lock:
+            return self._stop(timeout)
+
+    def _stop(self, timeout):
+        self._stopping = True
+        proc = getattr(self, "_proc", None)
+        if not self.is_running():
+            self._finish(DISCONNECTED)
+            return True
         self._set_state(DISCONNECTING)
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=timeout)
-        except Exception:
+        mgmt = getattr(self, "_mgmt", None)
+        if mgmt is not None and not mgmt.closed.is_set():
             try:
-                proc.kill()
+                mgmt.command("signal SIGTERM", timeout=5)
+            except AIQuickVPNError:
+                pass
+            if self._wait_gone(timeout):
+                self._finish(DISCONNECTED)
+                return True
+        # fallback
+        elevated = getattr(self, "_elevated", self._privileged)
+        if proc is not None and not elevated:
+            try:
+                proc.terminate()
             except Exception:
                 pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        else:
+            if proc is not None:
+                try:
+                    proc.terminate()        # works for a sudo wrapper
+                except Exception:
+                    pass
+            if not self._wait_gone(2.0):
+                target = self.pid or getattr(proc, "pid", None)
+                if target and is_our_openvpn(target, self._markers()):
+                    self._log(f"stopping openvpn PID {target} with "
+                              "administrator rights")
+                    privileged_kill(target)
+        if self._wait_gone(8.0):
+            self._finish(DISCONNECTED)
+            return True
+        target = self.pid or getattr(proc, "pid", None)
+        self.last_error = (
+            f"openvpn (PID {target}) is still running and could not be "
+            "stopped — approve the administrator prompt, or end it from a "
+            "terminal")
+        self._log(self.last_error)
+        self._stopping = False
+        self._set_state(ERROR)
+        return False
+
+    def _finish(self, state):
+        self._cleanup()
         self._proc = None
-        self._set_state(DISCONNECTED)
+        self._set_state(state)
+
+    def _cleanup(self):
+        mgmt = getattr(self, "_mgmt", None)
+        if mgmt is not None:
+            mgmt.close()
+        self._mgmt = None
+        if getattr(self, "_endpoint", None) is not None or \
+                getattr(self, "adopted", False):
+            clear_session()
+
+    def detach(self) -> None:
+        """Leave the tunnel running and drop our handles (app quit by choice).
+
+        The session record stays, so the next app start reattaches.
+        """
+        mgmt = getattr(self, "_mgmt", None)
+        if mgmt is not None:
+            mgmt.close()
+        self._mgmt = None
+
+    # -- reattach -----------------------------------------------------------------
+    @classmethod
+    def attach_existing(cls, *, on_state=None, on_log=None, on_prompt=None):
+        """Reattach to a tunnel a previous app run left running, or ``None``.
+
+        Uses the session record + management interface in the private
+        runtime directory.  A stale record (openvpn gone) is cleaned up.
+        """
+        sess = read_session()
+        if not sess or not sess.get("profile"):
+            return None
+        d = runtime_dir(create=False)
+        ep = None
+        if sess.get("socket"):
+            ep = Endpoint(path=sess["socket"])
+        elif sess.get("port"):
+            try:
+                with open(os.path.join(d, PASSWORD_FILE), "r",
+                          encoding="utf-8") as fh:
+                    pw = fh.read().strip()
+            except OSError:
+                pw = None
+            ep = Endpoint(port=int(sess["port"]), password=pw)
+        if ep is None:
+            clear_session()
+            return None
+        try:
+            conn = cls(sess["profile"], on_state=on_state, on_log=on_log,
+                       on_prompt=on_prompt,
+                       privileged=bool(sess.get("elevated", True)))
+        except AIQuickVPNError:
+            clear_session()
+            return None
+        conn.adopted = True
+        conn._endpoint = ep
+        conn._elevated = bool(sess.get("elevated", True))
+        client = ManagementClient(ep, on_notify=conn._on_mgmt,
+                                  on_close=conn._on_mgmt_close)
+        try:
+            client.connect(timeout=1.5)
+        except AIQuickVPNError:
+            if sess.get("pid") and pid_alive(sess["pid"]) and \
+                    is_our_openvpn(int(sess["pid"]), conn._markers()):
+                conn.pid = int(sess["pid"])  # alive but unreachable
+                conn.state = CONNECTED
+                return conn
+            clear_session()
+            return None
+        conn._mgmt = client
+        conn.pid = client.pid() or sess.get("pid")
+        name = client.current_state()
+        try:
+            client.command("state on")
+        except AIQuickVPNError:
+            pass
+        conn.attached.set()
+        conn.state = MGMT_STATE_MAP.get(name or "", CONNECTING)
+        if conn.state == CONNECTED:
+            conn._ever_connected = True
+        if name is None:
+            conn._safe_command("hold release")
+        return conn
+
+
+def stop_orphans(pids: List[int]) -> List[int]:
+    """SIGTERM verified orphan openvpn PIDs; returns those still running."""
+    markers = [appconfig.profiles_dir()]
+    for pid in pids:
+        if is_our_openvpn(pid, markers):
+            privileged_kill(pid)
+    end = time.monotonic() + 8
+    left = list(pids)
+    while left and time.monotonic() < end:
+        left = [p for p in left if pid_alive(p)]
+        if left:
+            time.sleep(0.2)
+    return left
 
 
 def connect_blocking(profile_name: str, *, auth_file: Optional[str] = None,
@@ -610,9 +1329,11 @@ def connect_blocking(profile_name: str, *, auth_file: Optional[str] = None,
     """Connect in the foreground, streaming ``openvpn`` output until it exits.
 
     Used by the CLI: it truly shells out to ``openvpn`` and blocks (Ctrl-C
-    stops it, the standard OpenVPN idiom).  Returns the process exit code.
-    Raises :class:`AIQuickVPNError` before launching if ``openvpn`` or the
-    profile is missing.
+    stops it -- the terminal delivers SIGINT to openvpn itself even when it
+    runs as root).  stdin stays the terminal, so openvpn's own prompts for
+    username/password, a static-challenge OTP or a key passphrase work.
+    Returns the process exit code.  Raises :class:`AIQuickVPNError` before
+    launching if ``openvpn`` or the profile is missing.
     """
     if out is None:
         out = sys.stdout
@@ -624,7 +1345,7 @@ def connect_blocking(profile_name: str, *, auth_file: Optional[str] = None,
     args = build_connect_args(pfile, auth_file=auth_file)
     argv = [*_privilege_prefix(), openvpn_path(), *args] if privileged \
         else [openvpn_path(), *args]
-    proc = _spawn(argv)
+    proc = _spawn_interactive(argv)
     try:
         if proc.stdout is not None:
             for line in proc.stdout:
@@ -636,9 +1357,12 @@ def connect_blocking(profile_name: str, *, auth_file: Optional[str] = None,
         proc.wait()
     except KeyboardInterrupt:  # pragma: no cover - interactive
         try:
-            proc.terminate()
-            proc.wait(timeout=8)
+            proc.wait(timeout=10)       # openvpn got the SIGINT too
         except Exception:
-            pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
         return 130
     return proc.returncode if proc.returncode is not None else 0

@@ -35,12 +35,29 @@ clearly and simply does nothing — it never fails cryptically.
 - **Connect / disconnect / live status** with a streaming session log, plus an
   optional **tray icon** whose colour reflects the tunnel state (green =
   connected, amber = connecting, red = failed, grey = off).
+- **Disconnect that really disconnects.** openvpn runs with a private
+  management interface (a `0700` unix socket restricted to your user; on
+  Windows a password-guarded `127.0.0.1` port), and Disconnect sends it
+  `signal SIGTERM` — no `sudo kill`, even though openvpn runs as root. If
+  that channel is gone, the app stops the *verified* openvpn PID with an
+  administrator prompt, and it never shows "Not connected" while openvpn is
+  still running. Closing the app (or tray → Quit) disconnects first; a
+  tunnel left running by an earlier session is reattached at startup.
+- **Two-factor and other prompts.** Profiles with `auth-user-pass`,
+  `static-challenge` (one-time codes, shown or hidden per the echo flag, sent
+  in OpenVPN's `SCRV1` format), CRV1 dynamic challenges from the server, and
+  passphrase-protected private keys get a sign-in dialog at connect time.
 - **OS-aware storage.** Imported profiles and settings live in the right
   per-OS location — `%APPDATA%\AIQuickVPN` on Windows, `$XDG_CONFIG_HOME`
   (`~/.config/aiquick-vpn`) on Linux, Application Support on macOS.
-- **No phone-home.** No telemetry, no dial-home, no auto-update. Credentials
-  are asked for at connect time, written to a private temp file consumed by
-  `openvpn`, and deleted as soon as the tunnel is up — never stored.
+- **No phone-home.** No telemetry, no dial-home, no auto-update. Passwords,
+  one-time codes, challenge responses and key passphrases are passed to
+  `openvpn` over the management socket — never written to disk, never on a
+  command line, never stored. Only the username can be remembered, and only
+  if you tick *Remember username*.
+- **Script warning.** Profiles that would run their own commands as root
+  (`up`/`down` with `script-security 2`, or a `plugin`) are flagged in the
+  profile info and the session log — only use profiles you trust.
 - **Graceful without `openvpn`.** Missing binary → a clear, actionable message
   instead of a crash.
 
@@ -51,7 +68,8 @@ aiquickvpn status                       # is openvpn installed? where are profil
 aiquickvpn import ~/office.ovpn --name office
 aiquickvpn list                         # imported profiles + their first remote
 aiquickvpn info office                  # remotes / proto / cipher / login type
-aiquickvpn connect office               # brings the tunnel UP (Ctrl-C to stop)
+aiquickvpn connect office               # brings the tunnel UP (Ctrl-C to stop);
+                                        # openvpn prompts for password / OTP here
 aiquickvpn connect office --auth-user-pass ~/creds.txt   # non-interactive auth
 aiquickvpn remove office
 ```
